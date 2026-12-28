@@ -14,23 +14,19 @@
 
 package buf
 
-// This is an adapted version
-
 import (
 	"fmt"
 	"maps"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
 	"buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go/buf/validate"
 	"buf.build/go/protovalidate"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
-
-// This is an adapted version.
 
 // An enumeration of the JSON Schema type names.
 const (
@@ -75,14 +71,6 @@ func WithAdditionalProperties() GeneratorOption {
 	}
 }
 
-// WithStringOnly64BitIntegers makes 64-bit integer fields use only the protobuf
-// JSON string representation in generated schemas.
-func WithStringOnly64BitIntegers() GeneratorOption {
-	return func(p *Generator) {
-		p.stringOnly64BitIntegers = true
-	}
-}
-
 // WithStrict sets the generator to require input be pre-normalized.
 //
 // When a JSON value is converted to protobuf, the converter uses the protobuf
@@ -115,28 +103,16 @@ func WithBundle() GeneratorOption {
 	}
 }
 
-// Generate generates a JSON schema for the given message descriptor, with protobuf field names.
-func Generate(input protoreflect.MessageDescriptor, opts ...GeneratorOption) map[string]interface{} {
-	generator := NewGenerator(opts...)
-	entry, err := generator.generate(input)
-	if err != nil {
-		return map[string]interface{}{}
-	}
-	delete(entry.schema, "$schema")
-	delete(entry.schema, "$id")
-	delete(entry.schema, "title")
-	return entry.schema
-}
-
 // Generator is a JSON schema generator for protobuf messages.
 type Generator struct {
-	schema                  map[protoreflect.FullName]*msgSchema
-	custom                  map[protoreflect.FullName]func(protoreflect.MessageDescriptor, *validate.FieldRules, map[string]any) error
-	useJSONNames            bool
-	additionalProperties    bool
-	stringOnly64BitIntegers bool
-	strict                  bool
-	bundle                  bool
+	schema               map[protoreflect.FullName]*msgSchema
+	custom               map[protoreflect.FullName]func(protoreflect.MessageDescriptor, *validate.FieldRules, map[string]any) error
+	useJSONNames         bool
+	additionalProperties bool
+	strict               bool
+	bundle               bool
+	string64             bool
+	output               bool
 }
 
 // NewGenerator creates a new JSON schema generator with the given options.
@@ -289,26 +265,30 @@ func (p *Generator) generate(desc protoreflect.MessageDescriptor) (*msgSchema, e
 func (p *Generator) generateMessage(entry *msgSchema) error {
 	entry.schema["type"] = jsObject
 	p.setDescription(entry.desc, entry.schema)
+	p.setDeprecated(entry.desc, entry.schema)
+	if p.output {
+		return p.generateOutputProperties(entry)
+	}
+	if err := p.addOneOfConstraints(entry); err != nil {
+		return err
+	}
+
 	var required []string
 	properties := make(map[string]any)
 	patternProperties := make(map[string]any)
 	for i := range entry.desc.Fields().Len() {
 		field := entry.desc.Fields().Get(i)
 		visibility := p.shouldIgnoreField(field)
-		if visibility == FieldIgnore {
+		if visibility == FieldIgnore || (visibility == FieldHide && p.strict) {
 			continue
 		}
 		rules, err := p.getFieldRules(field)
 		if err != nil {
 			return err
 		}
-		if (rules.GetRequired() && rules.GetIgnore() != validate.Ignore_IGNORE_IF_ZERO_VALUE) || // Required by validate rules.
-			(p.strict && p.hasImplicitDefault(field, field.IsList() || field.IsMap(), rules)) { // Required by strict mode.
-			if p.useJSONNames {
-				required = append(required, field.JSONName())
-			} else {
-				required = append(required, string(field.Name()))
-			}
+		names := p.acceptedNames(field)
+		if len(names) == 0 {
+			return fmt.Errorf("no unambiguous ProtoJSON name for field %q", field.FullName())
 		}
 
 		// Generate the schema.
@@ -316,12 +296,23 @@ func (p *Generator) generateMessage(entry *msgSchema) error {
 		if err != nil {
 			return fmt.Errorf("failed to generate field %q: %w", field.FullName(), err)
 		}
-		// Add the field schema to the properties.
-		aliases := p.addFieldProperties(field, visibility == FieldHide, fieldSchema, properties)
+		if isRequired(field) {
+			required = entry.requireField(field, fieldSchema, names, required)
+		} else if (rules.GetRequired() && rules.GetIgnore() != validate.Ignore_IGNORE_IF_ZERO_VALUE) || // Required by validate rules.
+			(p.strict && p.hasImplicitDefault(field, field.IsList() || field.IsMap(), rules)) { // Required by strict mode.
+			required = append(required, names[0])
+		}
+		// Add the field schema to the properties, or hide it behind an alias.
+		// TODO: Add an option to include custom alias.
+		aliases := names[1:]
+		if visibility == FieldHide {
+			aliases = names
+		} else {
+			properties[names[0]] = fieldSchema
+		}
 		// Add any aliases to the pattern properties.
 		if !p.strict && len(aliases) > 0 {
-			pattern := "^(" + strings.Join(aliases, "|") + ")$"
-			patternProperties[pattern] = fieldSchema
+			patternProperties[aliasPattern(aliases)] = fieldSchema
 		}
 	}
 	entry.schema["properties"] = properties
@@ -335,38 +326,101 @@ func (p *Generator) generateMessage(entry *msgSchema) error {
 	return nil
 }
 
-func (p *Generator) addFieldProperties(
-	field protoreflect.FieldDescriptor,
-	hide bool,
-	fieldSchema map[string]any,
-	properties map[string]any) []string {
-	// TODO: Add an option to include custom alias.
-	aliases := make([]string, 0, 1)
-	if p.useJSONNames {
-		// Add the JSON name as the primary name.
-		if hide {
-			aliases = append(aliases, field.JSONName())
-		} else {
-			properties[field.JSONName()] = fieldSchema
+// addOneOfConstraints adds a mutual exclusion constraint for each oneof.
+func (p *Generator) addOneOfConstraints(entry *msgSchema) error {
+	var allOf []map[string]any
+	for oneofIndex := range entry.desc.Oneofs().Len() {
+		oneof := entry.desc.Oneofs().Get(oneofIndex)
+		if oneof.IsSynthetic() {
+			continue // Wraps a single proto3 optional field, so there is no choice.
 		}
-		// Add the proto name as an alias.
-		if field.JSONName() != string(field.Name()) {
-			aliases = append(aliases, string(field.Name()))
-		}
-		return aliases
-	}
 
-	// Add the proto name as the primary name.
-	if hide {
-		aliases = append(aliases, string(field.Name()))
-	} else {
-		properties[string(field.Name())] = fieldSchema
+		var names []string
+		for fieldIndex := range oneof.Fields().Len() {
+			field := oneof.Fields().Get(fieldIndex)
+			fieldVisibility := p.shouldIgnoreField(field)
+			if fieldVisibility == FieldIgnore || (fieldVisibility == FieldHide && p.strict) {
+				continue
+			}
+			names = append(names, p.acceptedNames(field)...)
+		}
+		if len(names) == 0 {
+			continue
+		}
+
+		rules, err := protovalidate.ResolveOneofRules(oneof)
+		if err != nil {
+			return fmt.Errorf("failed to resolve rules for oneof %q: %w", oneof.FullName(), err)
+		}
+		branches := make([]map[string]any, 0, len(names)+1)
+		for _, name := range names {
+			branches = append(branches, map[string]any{"required": []string{name}})
+		}
+		if !rules.GetRequired() {
+			// A oneof that is not required may have no member set.
+			branches = append(branches, map[string]any{
+				"propertyNames": map[string]any{"not": map[string]any{"enum": names}},
+			})
+		}
+		allOf = append(allOf, map[string]any{"oneOf": branches})
 	}
-	// Add the JSON name as an alias.
-	if field.JSONName() != string(field.Name()) {
-		aliases = append(aliases, field.JSONName())
+	if len(allOf) > 0 {
+		entry.schema["allOf"] = allOf
 	}
-	return aliases
+	return nil
+}
+
+// acceptedNames lists the JSON keys that reach the field, most preferred first.
+func (p *Generator) acceptedNames(field protoreflect.FieldDescriptor) []string {
+	protoName, jsonName := field.TextName(), field.JSONName()
+	primary, alternate := protoName, jsonName
+	if p.useJSONNames {
+		primary, alternate = jsonName, protoName
+	}
+	// Strict schemas describe protojson output, which always uses the primary name.
+	if p.strict {
+		return []string{primary}
+	}
+	if field.ContainingMessage().Fields().ByJSONName(jsonName) != field {
+		return unshadowedProtoName(field)
+	}
+	// protojson resolves a key by jsonName before protoName, so we drop the
+	// protoName if it is already another field's jsonName.
+	// This check also drops protoName if protoName == jsonName.
+	if field.ContainingMessage().Fields().ByJSONName(protoName) != nil {
+		return []string{jsonName}
+	}
+	return []string{primary, alternate}
+}
+
+// setDeprecated marks the schema as deprecated if the descriptor has the
+// `deprecated` option set in its Protobuf options.
+func (p *Generator) setDeprecated(desc protoreflect.Descriptor, schema map[string]any) {
+	if isDeprecated(desc) {
+		schema["deprecated"] = true
+	}
+}
+
+// isDeprecated reports whether the descriptor has the `deprecated` option set
+// in its Protobuf options.
+func isDeprecated(desc protoreflect.Descriptor) bool {
+	fileDeprecated := false
+	if fileOptions := desc.ParentFile().Options(); fileOptions != nil {
+		if fo, ok := fileOptions.(*descriptorpb.FileOptions); ok {
+			fileDeprecated = fo.GetDeprecated()
+		}
+	}
+	switch options := desc.Options().(type) {
+	case *descriptorpb.MessageOptions:
+		return options.GetDeprecated() || fileDeprecated
+	case *descriptorpb.FieldOptions:
+		return options.GetDeprecated()
+	case *descriptorpb.EnumOptions:
+		return options.GetDeprecated() || fileDeprecated
+	case *descriptorpb.EnumValueOptions:
+		return options.GetDeprecated()
+	}
+	return false
 }
 
 func (p *Generator) setDescription(desc protoreflect.Descriptor, schema map[string]any) {
@@ -408,6 +462,7 @@ func (p *Generator) setDescription(desc protoreflect.Descriptor, schema map[stri
 func (p *Generator) generateField(entry *msgSchema, field protoreflect.FieldDescriptor, rules *validate.FieldRules) (map[string]any, error) {
 	var schema = make(map[string]any)
 	p.setDescription(field, schema)
+	p.setDeprecated(field, schema)
 	if err := p.generateFieldValidation(entry, field, false, rules, schema); err != nil {
 		return nil, err
 	}
@@ -430,6 +485,9 @@ func (p *Generator) generateFieldValidation(entry *msgSchema, field protoreflect
 		schema = items
 		rules = rules.GetRepeated().GetItems()
 		hasImplicitPresence = true
+	}
+	if p.string64 && p.generateString64(field, hasImplicitPresence, rules, schema) {
+		return nil
 	}
 	switch field.Kind() {
 	case protoreflect.BoolKind:
@@ -514,20 +572,6 @@ func (p *Generator) generateDefault(field protoreflect.FieldDescriptor, hasImpli
 	}
 }
 
-// generate64BitIntegerStringDefault sets string defaults for 64-bit integer
-// schemas that intentionally expose only the protobuf JSON string form.
-func (p *Generator) generate64BitIntegerStringDefault(field protoreflect.FieldDescriptor, hasImplicitPresence bool, rules *validate.FieldRules, schema map[string]any) {
-	if p.strict || !p.hasImplicitDefault(field, hasImplicitPresence, rules) {
-		return
-	}
-	switch field.Kind() {
-	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
-		schema["default"] = strconv.FormatInt(field.Default().Int(), 10)
-	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
-		schema["default"] = strconv.FormatUint(field.Default().Uint(), 10)
-	}
-}
-
 func nameToTitle(name protoreflect.Name) string {
 	// Convert camel case to space separated words.
 	var result strings.Builder
@@ -556,9 +600,10 @@ func (p *Generator) generateBoolValidation(field protoreflect.FieldDescriptor, h
 }
 
 type enumValueSelector struct {
-	remove bool
-	number int32
-	name   protoreflect.Name
+	remove     bool
+	deprecated bool
+	number     int32
+	name       protoreflect.Name
 }
 
 func (p *Generator) generateEnumValidation(field protoreflect.FieldDescriptor, hasImplicitPresence bool, rules *validate.FieldRules, schema map[string]any) {
@@ -580,9 +625,10 @@ func (p *Generator) generateEnumValidation(field protoreflect.FieldDescriptor, h
 	for i := range field.Enum().Values().Len() {
 		val := field.Enum().Values().Get(i)
 		enumValues[i] = enumValueSelector{
-			remove: !allowZero && val.Number() == 0,
-			number: int32(val.Number()),
-			name:   val.Name(),
+			remove:     !allowZero && val.Number() == 0,
+			deprecated: isDeprecated(val),
+			number:     int32(val.Number()),
+			name:       val.Name(),
 		}
 	}
 
@@ -616,21 +662,36 @@ func (p *Generator) generateEnumValidation(field protoreflect.FieldDescriptor, h
 	// Add the selected enum names to the schema, in order of declaration.
 	int32Values := make([]int32, 0, len(enumValues))
 	stringValues := make([]string, 0, len(enumValues))
+	// Deprecated values are emitted as their own schemas, since JSON Schema can
+	// only annotate a whole schema and not individual members of an enum array.
+	deprecatedValues := make([]map[string]any, 0, len(enumValues))
 	for _, enumValue := range enumValues {
 		if enumValue.remove {
 			continue
 		}
 		int32Values = append(int32Values, enumValue.number)
-		if hideZero && enumValue.number == 0 {
+		switch {
+		case hideZero && enumValue.number == 0:
 			// Use a pattern so IDEs don't suggest the zero value, but it is considered valid when explicitly specified.
-			anyOf = append(anyOf, map[string]any{"type": jsString, "pattern": "^" + string(enumValue.name) + "$"})
-		} else {
+			valueSchema := map[string]any{"type": jsString, "pattern": "^" + string(enumValue.name) + "$"}
+			if enumValue.deprecated {
+				valueSchema["deprecated"] = true
+			}
+			anyOf = append(anyOf, valueSchema)
+		case enumValue.deprecated:
+			deprecatedValues = append(deprecatedValues, map[string]any{
+				"type":       jsString,
+				"const":      string(enumValue.name),
+				"deprecated": true,
+			})
+		default:
 			stringValues = append(stringValues, string(enumValue.name))
 		}
 	}
 	if len(stringValues) > 0 {
 		anyOf = append(anyOf, map[string]any{"type": jsString, "enum": stringValues})
 	}
+	anyOf = append(anyOf, deprecatedValues...)
 
 	if !p.strict {
 		// Add the integer values to the schema, in order of value.
@@ -655,6 +716,8 @@ func (p *Generator) generateEnumValidation(field protoreflect.FieldDescriptor, h
 	}
 
 	schema["title"] = nameToTitle(field.Enum().Name())
+	// A field referencing a deprecated enum type is itself deprecated.
+	p.setDeprecated(field.Enum(), schema)
 	p.generateDefault(field, hasImplicitPresence, rules, schema)
 }
 
@@ -827,12 +890,6 @@ func (p *Generator) generateInt32Validation(field protoreflect.FieldDescriptor, 
 }
 
 func (p *Generator) generateInt64Validation(field protoreflect.FieldDescriptor, hasImplicitPresence bool, rules *validate.FieldRules, schema map[string]any) {
-	if p.stringOnly64BitIntegers {
-		schema["type"] = jsString
-		schema["pattern"] = "^-?[0-9]+$"
-		p.generate64BitIntegerStringDefault(field, hasImplicitPresence, rules, schema)
-		return
-	}
 	switch {
 	default:
 		if p.strict {
@@ -962,12 +1019,6 @@ func (p *Generator) generateUint32Validation(field protoreflect.FieldDescriptor,
 }
 
 func (p *Generator) generateUint64Validation(field protoreflect.FieldDescriptor, hasImplicitPresence bool, rules *validate.FieldRules, schema map[string]any) {
-	if p.stringOnly64BitIntegers {
-		schema["type"] = jsString
-		schema["pattern"] = "^[0-9]+$"
-		p.generate64BitIntegerStringDefault(field, hasImplicitPresence, rules, schema)
-		return
-	}
 	switch {
 	default:
 		if p.strict {
@@ -1001,8 +1052,8 @@ func (p *Generator) generateFloatValidation(field protoreflect.FieldDescriptor, 
 	switch {
 	default:
 		if bits == 32 {
-			numberSchema["minimum"] = -math.MaxFloat32
-			numberSchema["maximum"] = math.MaxFloat32
+			numberSchema["minimum"] = -float32(math.MaxFloat32)
+			numberSchema["maximum"] = float32(math.MaxFloat32)
 		}
 	case rules.GetFloat() != nil:
 		if rules.GetFloat().GetFinite() {
@@ -1082,7 +1133,7 @@ func (p *Generator) generateFloatValidation(field protoreflect.FieldDescriptor, 
 				numberSchema["minimum"] = greaterThan.Gte
 			}
 		default:
-			numberSchema["minimum"] = -math.MaxFloat32
+			numberSchema["minimum"] = -float32(math.MaxFloat32)
 		}
 		switch lessThan := rules.GetFloat().GetLessThan().(type) {
 		case *validate.FloatRules_Lt:
@@ -1098,7 +1149,7 @@ func (p *Generator) generateFloatValidation(field protoreflect.FieldDescriptor, 
 			}
 			numberSchema["maximum"] = lessThan.Lte
 		default:
-			numberSchema["maximum"] = math.MaxFloat32
+			numberSchema["maximum"] = float32(math.MaxFloat32)
 		}
 	case rules.GetDouble() != nil:
 		if rules.GetDouble().GetFinite() {
@@ -1434,12 +1485,18 @@ func (p *Generator) generateBytesValidation(field protoreflect.FieldDescriptor, 
 }
 
 func (p *Generator) generateMessageValidation(entry *msgSchema, field protoreflect.FieldDescriptor, schema map[string]any) error {
-	nested := &msgSchema{
-		desc:   field.Message(),
-		schema: schema,
-		id:     p.getID(field.Message(), false),
+	// Create a reference to the message type.
+	if entry != nil {
+		if entry.refs == nil {
+			entry.refs = map[protoreflect.FullName]struct{}{field.Message().FullName(): {}}
+		} else {
+			entry.refs[field.Message().FullName()] = struct{}{}
+		}
 	}
-	return p.generateMessage(nested)
+	schema["$ref"] = p.getRef(field)
+	// Ensure the schema for the message type is generated.
+	_, err := p.generate(field.Message())
+	return err
 }
 
 func (p *Generator) generateWrapperValidation(
@@ -1466,7 +1523,7 @@ func (p *Generator) makeWktGenerators() map[protoreflect.FullName]func(protorefl
 
 	result["google.protobuf.Duration"] = func(_ protoreflect.MessageDescriptor, _ *validate.FieldRules, schema map[string]any) error { // nolint: unparam
 		schema["type"] = jsString
-		schema["format"] = "duration"
+		// ProtoJSON uses seconds (e.g. "1.5s"), not ISO 8601 durations.
 		return nil
 	}
 	result["google.protobuf.FieldMask"] = func(_ protoreflect.MessageDescriptor, _ *validate.FieldRules, schema map[string]any) error { // nolint: unparam

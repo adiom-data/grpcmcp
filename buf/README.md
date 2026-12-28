@@ -1,46 +1,43 @@
-# JSON Schema Adapter
+# JSON Schema adapter
 
-This package is an adapted copy of Buf's protobuf JSON Schema generator:
+[Buf's JSON Schema generator](https://github.com/bufbuild/protoschema-plugins/blob/4f221a564bbc0bf7416e676528a92d96b3d6d88a/internal/protoschema/jsonschema/jsonschema.go)
+lives in an internal Go package. We maintain a local copy in `jsonschema.go`.
 
-https://github.com/bufbuild/protoschema-plugins/blob/main/internal/protoschema/jsonschema/jsonschema.go
+## Local behavior
 
-It is kept local because `grpcmcp` needs a single JSON Schema object for each
-MCP tool input. The upstream generator is designed to emit a set of schemas
-with `$id`, `$ref`, and optional bundled `$defs`.
-
-## Local adaptations
-
-Keep these changes when updating from upstream:
-
-* Package name is `buf`, not `jsonschema`.
-* `Generate(desc, opts...) map[string]interface{}` is the public API used by
-  `main.go`.
-* `Generate` returns only the root message schema and strips root `$schema`,
-  `$id`, and `title` so the result stays suitable for
-  `mcp.NewToolWithRawSchema`.
-* Nested message fields are inlined instead of emitted as `$ref` references.
-* Trailing protobuf comments are appended to descriptions, preserving the older
-  local behavior.
-* `WithStringOnly64BitIntegers` is a local option used by the `--string64` CLI
-  flag. It emits 64-bit protobuf integer fields as string schemas only, avoiding
-  precision ambiguity for JavaScript-based MCP clients while keeping the default
-  upstream-compatible either-number-or-string behavior.
-* `base64EncodedLength` includes a local fix for byte lengths divisible by 3:
-  padding must be `(4 - (characters % 4)) % 4`.
+* `adapter.go` exposes the root properties directly to MCP clients. It uses
+  Buf's bundler to collect nested and recursive schemas in local `$defs`.
+  `GenerateInput` reports errors and `Generate` retains the original API.
+* `required.go` adds `google.api.field_behavior = REQUIRED` to input schemas
+  and checks presence at runtime. Both paths use Buf's `acceptedNames` with
+  a guard for duplicate JSON names. We escape aliases only in regex patterns.
+  Buf's unchanged `addOneOfConstraints` runs first, then we append required
+  alias constraints to the same `allOf` array. `WithStrict()` excludes
+  `jsonschema:hide` fields from both properties and required keys.
+  The `jsonschema:ignore` and `jsonschema:hide` comments affect only the
+  generated schema. Runtime checks still apply to fields supplied by middleware.
+* `output.go` uses the same bundler for object-shaped ProtoJSON results.
+  It allows omitted defaults, skips request validation rules, and handles
+  map keys and enum values as emitted by ProtoJSON.
+* The `--string64` option uses `WithStringOnly64BitIntegers` to describe 64-bit
+  integers and their defaults as strings, including inside lists and maps.
+* The generator uses package `buf`, appends trailing comments to descriptions,
+  and fixes base64 padding when the input length is divisible by three.
+  Float32 bounds use the same precision as the serializer. Protobuf durations
+  are strings in seconds, so the ISO 8601 duration format does not apply.
 
 ## Updating
 
-To refresh this file from upstream:
+Compare the current copy with the pinned revision before refreshing it.
+Run these commands from the grpcmcp root with a checkout of `bufbuild/protoschema-plugins`.
 
-1. Copy the latest upstream `jsonschema.go` into this directory.
-2. Re-apply the local adaptations above.
-3. Run:
+```sh
+upstream=/path/to/protoschema-plugins
+revision=4f221a564bbc0bf7416e676528a92d96b3d6d88a
+file=internal/protoschema/jsonschema/jsonschema.go
+git -C "$upstream" show "$revision:$file" | diff -u - buf/jsonschema.go
+```
 
-   ```sh
-   gofmt -w buf/jsonschema.go buf/jsonschema_test.go
-   go test ./...
-   go vet ./...
-   ```
-
-The tests in `buf/jsonschema_test.go` cover the local base64 bound fix and the
-64-bit integer schema modes.
+Review changes to the upstream file since that revision, reapply the local
+behavior still needed, and update the pinned link and revision above.
+Run `gofmt -w buf/*.go`, `go test ./...` and `go vet ./...`.

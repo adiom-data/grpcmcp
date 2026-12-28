@@ -26,7 +26,6 @@ import (
 )
 
 var protojsonMarshaller = protojson.MarshalOptions{UseProtoNames: true}
-var protojsonUnmarshaller = protojson.UnmarshalOptions{DiscardUnknown: true}
 
 // ToolHeaderProvider provides headers for outbound backend gRPC requests.
 type ToolHeaderProvider func(context.Context, mcp.CallToolRequest) (http.Header, error)
@@ -42,6 +41,11 @@ type Config struct {
 	Services    []protoreflect.FullName
 	Headers     ToolHeaderProvider
 	String64    bool
+
+	// RejectUnknownArguments rejects unknown protobuf fields and enum names
+	// in tool arguments. By default, grpcmcp discards them. Discarded
+	// values cannot satisfy required enum fields.
+	RejectUnknownArguments bool
 }
 
 // StaticHeaders returns a ToolHeaderProvider that always returns the supplied
@@ -128,6 +132,11 @@ func NewServer(cfg Config) (*server.MCPServer, error) {
 
 	httpClient := backendHTTPClient(cfg.BaseURL, cfg.HTTPClient)
 	connectOpts := connectOptions(cfg.UseConnect)
+	unmarshal := protojson.UnmarshalOptions{DiscardUnknown: !cfg.RejectUnknownArguments}
+	var schemaOpts []buf.GeneratorOption
+	if cfg.String64 {
+		schemaOpts = append(schemaOpts, buf.WithStringOnly64BitIntegers())
+	}
 
 	srv := server.NewMCPServer(cfg.ServerName, cfg.Version)
 
@@ -157,33 +166,13 @@ func NewServer(cfg Config) (*server.MCPServer, error) {
 					// Backend gRPC streaming methods are not exposed as MCP tools.
 					continue
 				}
-				var schemaOpts []buf.GeneratorOption
-				if cfg.String64 {
-					schemaOpts = append(schemaOpts, buf.WithStringOnly64BitIntegers())
-				}
-				input := buf.Generate(m.Input(), schemaOpts...)
-				j, err := json.Marshal(input)
+				tool, err := newTool(m, schemaOpts...)
 				if err != nil {
-					return nil, err
-				}
-				var rawJSON json.RawMessage
-				if err := rawJSON.UnmarshalJSON(j); err != nil {
-					return nil, err
-				}
-				src := desc.SourceLocations().ByDescriptor(m)
-				var descriptions []string
-				if src.LeadingComments != "" {
-					descriptions = append(descriptions, strings.TrimSpace(src.LeadingComments))
-				}
-				if src.TrailingComments != "" {
-					descriptions = append(descriptions, strings.TrimSpace(src.TrailingComments))
+					return nil, fmt.Errorf("build tool for %s: %w", m.FullName(), err)
 				}
 				procedure := fmt.Sprintf("/%v/%v", s.FullName(), m.Name())
-				description := strings.Join(descriptions, " | ")
 				c := connect.NewClient[dynamicpb.Message, dynamicpb.Message](httpClient, cfg.BaseURL+procedure, connect.WithSchema(m), connect.WithClientOptions(connectOpts...))
-
-				name := strings.ReplaceAll(fmt.Sprintf("%v__%v", s.FullName(), m.Name()), ".", "_")
-				srv.AddTool(mcp.NewToolWithRawSchema(name, description, rawJSON), toolHandler(c, m.Input(), cfg.Headers))
+				srv.AddTool(tool, toolHandler(c, m.Input(), cfg.Headers, unmarshal, tool.RawOutputSchema != nil))
 			}
 		}
 	}
@@ -191,15 +180,53 @@ func NewServer(cfg Config) (*server.MCPServer, error) {
 	return srv, nil
 }
 
-func toolHandler(c *connect.Client[dynamicpb.Message, dynamicpb.Message], desc protoreflect.MessageDescriptor, headers ToolHeaderProvider) func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func newTool(m protoreflect.MethodDescriptor, opts ...buf.GeneratorOption) (mcp.Tool, error) {
+	input, err := buf.GenerateInput(m.Input(), opts...)
+	if err != nil {
+		return mcp.Tool{}, fmt.Errorf("input schema: %w", err)
+	}
+	rawInput, err := json.Marshal(input)
+	if err != nil {
+		return mcp.Tool{}, err
+	}
+	src := m.ParentFile().SourceLocations().ByDescriptor(m)
+	var descriptions []string
+	if src.LeadingComments != "" {
+		descriptions = append(descriptions, strings.TrimSpace(src.LeadingComments))
+	}
+	if src.TrailingComments != "" {
+		descriptions = append(descriptions, strings.TrimSpace(src.TrailingComments))
+	}
+	name := strings.ReplaceAll(fmt.Sprintf("%v__%v", m.Parent().FullName(), m.Name()), ".", "_")
+	tool := mcp.NewToolWithRawSchema(name, strings.Join(descriptions, " | "), rawInput)
+	methodOpts := m.Options().(*descriptorpb.MethodOptions)
+	if methodOpts.GetIdempotencyLevel() == descriptorpb.MethodOptions_NO_SIDE_EFFECTS {
+		tool.Annotations.ReadOnlyHint = proto.Bool(true)
+	}
+
+	output, err := buf.GenerateOutput(m.Output())
+	if err != nil {
+		return mcp.Tool{}, fmt.Errorf("output schema: %w", err)
+	}
+	if output != nil {
+		tool.RawOutputSchema, err = json.Marshal(output)
+		if err != nil {
+			return mcp.Tool{}, err
+		}
+	}
+	return tool, nil
+}
+
+func toolHandler(
+	c *connect.Client[dynamicpb.Message, dynamicpb.Message],
+	desc protoreflect.MessageDescriptor,
+	headers ToolHeaderProvider,
+	unmarshal protojson.UnmarshalOptions,
+	structured bool,
+) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		msg := dynamicpb.NewMessage(desc)
-		b, err := json.Marshal(request.Params.Arguments)
-		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
-		}
-
-		if err := protojsonUnmarshaller.Unmarshal(b, msg); err != nil {
+		if err := decodeArguments(&request, msg, unmarshal); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
 		req := connect.NewRequest(msg)
@@ -215,6 +242,9 @@ func toolHandler(c *connect.Client[dynamicpb.Message, dynamicpb.Message], desc p
 		res, err := protojsonMarshaller.Marshal(resp.Msg)
 		if err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
+		}
+		if structured {
+			return mcp.NewToolResultStructured(json.RawMessage(res), string(res)), nil
 		}
 		return mcp.NewToolResultText(string(res)), nil
 	}

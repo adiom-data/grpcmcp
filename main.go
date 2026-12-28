@@ -44,7 +44,8 @@ func main() {
 	bearerEnv := flag.String("bearer-env", "", "Environment variable for token to use in an Authorization bearer header")
 	baseURL := flag.String("url", "http://localhost:8090", "The url of the backend")
 	useConnect := flag.Bool("connect", false, "Use connect protocol (instead of gRPC)")
-	string64 := flag.Bool("string64", false, "Expose 64-bit protobuf integer fields as strings only in JSON schemas")
+	string64 := flag.Bool("string64", false, "Expose 64-bit protobuf integer fields as strings only in input schemas")
+	rejectUnknownArguments := flag.Bool("reject-unknown-arguments", false, "Reject unknown protobuf fields and enum names in tool arguments")
 
 	flag.Parse()
 
@@ -72,14 +73,15 @@ func main() {
 	serviceNames := parseServices(*services)
 
 	srv, err := grpcmcp.NewServer(grpcmcp.Config{
-		Headers:     grpcmcp.StaticHeaders(http.Header(headers)),
-		ServerName:  *serverName,
-		Version:     *serverVersion,
-		Descriptors: descriptorSet,
-		Services:    serviceNames,
-		BaseURL:     *baseURL,
-		UseConnect:  *useConnect,
-		String64:    *string64,
+		Headers:                grpcmcp.StaticHeaders(http.Header(headers)),
+		ServerName:             *serverName,
+		Version:                *serverVersion,
+		Descriptors:            descriptorSet,
+		Services:               serviceNames,
+		BaseURL:                *baseURL,
+		UseConnect:             *useConnect,
+		String64:               *string64,
+		RejectUnknownArguments: *rejectUnknownArguments,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)

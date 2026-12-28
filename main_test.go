@@ -52,6 +52,54 @@ func TestReflectedUnaryToolCallsBackend(t *testing.T) {
 	assertHealthCheckToolCall(t, client)
 }
 
+func TestRejectUnknownArgumentsIsPerServer(t *testing.T) {
+	backendURL := startReflectingHealthBackend(t)
+	backend := &recordingHTTPClient{client: http.DefaultClient}
+	cfg := grpcmcp.Config{
+		ServerName:  "test grpc mcp",
+		Version:     "test",
+		Descriptors: loadReflectedDescriptors(t, backendURL),
+		BaseURL:     backendURL,
+		HTTPClient:  backend,
+		UseConnect:  true,
+	}
+	defaultServer, err := grpcmcp.NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RejectUnknownArguments = true
+	strictServer, err := grpcmcp.NewServer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	permissive := startInProcessClient(t, defaultServer)
+	strict := startInProcessClient(t, strictServer)
+
+	req := mcp.CallToolRequest{}
+	req.Params.Name = healthCheckTool
+	req.Params.Arguments = map[string]any{
+		"service": grpchealth.HealthV1ServiceName,
+		"extra":   "unknown",
+	}
+	result, err := strict.CallTool(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := toolResultText(result)
+	if err != nil || !result.IsError || !strings.Contains(text, "extra") {
+		t.Fatalf("expected a tool error naming the unknown argument, got %+v, %v", result, err)
+	}
+	if got := backend.calls.Load(); got != 0 {
+		t.Fatalf("rejected arguments triggered %d backend calls", got)
+	}
+
+	result, err = permissive.CallTool(t.Context(), req)
+	if err != nil || result.IsError || backend.calls.Load() != 1 {
+		t.Fatalf("expected default server to call backend and ignore extra argument, got %+v, %v", result, err)
+	}
+	assertHealthCheckToolCall(t, strict)
+}
+
 func TestLoadDescriptorsFromFileBuildsServer(t *testing.T) {
 	backendURL := startReflectingHealthBackend(t)
 	descriptors := loadReflectedDescriptors(t, backendURL)
@@ -118,7 +166,14 @@ func TestStreamableHTTPTransportListsAndCallsReflectedTools(t *testing.T) {
 		t.Fatalf("streaming tool %q should not be listed over Streamable HTTP", healthWatchTool)
 	}
 
-	assertHealthCheckToolCall(t, client)
+	result := assertHealthCheckToolCall(t, client)
+	for _, tool := range tools.Tools {
+		if tool.Name == healthCheckTool {
+			schema := compileToolSchema(t, tool, "outputSchema")
+			assertSchemaValid(t, schema, result.StructuredContent)
+			assertSchemaInvalid(t, schema, map[string]any{"status": true})
+		}
+	}
 }
 
 func TestStreamableHTTPToolInputSchemasCompileAndValidate(t *testing.T) {
@@ -144,7 +199,7 @@ func TestStreamableHTTPToolInputSchemasCompileAndValidate(t *testing.T) {
 
 	var healthCheckSchema *jsonschemav6.Schema
 	for _, tool := range tools.Tools {
-		schema := compileToolInputSchema(t, tool)
+		schema := compileToolSchema(t, tool, "inputSchema")
 		if tool.Name == healthCheckTool {
 			healthCheckSchema = schema
 		}
@@ -254,7 +309,7 @@ func TestNewServerUsesConfiguredHTTPClient(t *testing.T) {
 	}
 }
 
-func assertHealthCheckToolCall(t *testing.T, client *mcpclient.Client) {
+func assertHealthCheckToolCall(t *testing.T, client *mcpclient.Client) *mcp.CallToolResult {
 	t.Helper()
 
 	req := mcp.CallToolRequest{}
@@ -285,6 +340,11 @@ func assertHealthCheckToolCall(t *testing.T, client *mcpclient.Client) {
 	if response.Status != "SERVING" {
 		t.Fatalf("expected SERVING status, got %q in %s", response.Status, text)
 	}
+	structured, ok := result.StructuredContent.(map[string]any)
+	if !ok || structured["status"] != response.Status {
+		t.Fatalf("structured result %v differs from text %s", result.StructuredContent, text)
+	}
+	return result
 }
 
 type recordingHTTPClient struct {
@@ -297,7 +357,7 @@ func (c *recordingHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	return c.client.Do(req)
 }
 
-func compileToolInputSchema(t *testing.T, tool mcp.Tool) *jsonschemav6.Schema {
+func compileToolSchema(t *testing.T, tool mcp.Tool, key string) *jsonschemav6.Schema {
 	t.Helper()
 
 	data, err := json.Marshal(tool)
@@ -308,23 +368,23 @@ func compileToolInputSchema(t *testing.T, tool mcp.Tool) *jsonschemav6.Schema {
 	if err := json.Unmarshal(data, &rawTool); err != nil {
 		t.Fatalf("unmarshal tool %q failed: %v", tool.Name, err)
 	}
-	rawSchema, ok := rawTool["inputSchema"]
+	rawSchema, ok := rawTool[key]
 	if !ok {
-		t.Fatalf("tool %q did not include inputSchema: %s", tool.Name, data)
+		t.Fatalf("tool %q did not include %s: %s", tool.Name, key, data)
 	}
 	var schemaDoc any
 	if err := json.Unmarshal(rawSchema, &schemaDoc); err != nil {
-		t.Fatalf("tool %q inputSchema is not JSON: %v; schema=%s", tool.Name, err, rawSchema)
+		t.Fatalf("tool %q %s is not JSON: %v; schema=%s", tool.Name, key, err, rawSchema)
 	}
 
 	compiler := jsonschemav6.NewCompiler()
 	schemaURL := tool.Name + ".schema.json"
 	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
-		t.Fatalf("add inputSchema for tool %q failed: %v; schema=%s", tool.Name, err, rawSchema)
+		t.Fatalf("add %s for tool %q failed: %v; schema=%s", key, tool.Name, err, rawSchema)
 	}
 	schema, err := compiler.Compile(schemaURL)
 	if err != nil {
-		t.Fatalf("compile inputSchema for tool %q failed: %v; schema=%s", tool.Name, err, rawSchema)
+		t.Fatalf("compile %s for tool %q failed: %v; schema=%s", key, tool.Name, err, rawSchema)
 	}
 	return schema
 }

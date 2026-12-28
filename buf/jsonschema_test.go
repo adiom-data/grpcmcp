@@ -1,16 +1,85 @@
 package buf
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
+
+func compileInput(t *testing.T, desc protoreflect.MessageDescriptor, opts ...GeneratorOption) *jsonschema.Schema {
+	t.Helper()
+	input, err := GenerateInput(desc, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("input.json", doc); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := c.Compile("input.json")
+	if err != nil {
+		t.Fatalf("compile input schema: %v\n%s", err, data)
+	}
+	return schema
+}
+
+func TestBundledRecursiveSchemas(t *testing.T) {
+	file, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Syntax: proto.String("proto3"), Name: proto.String("recursive.proto"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{Name: proto.String("Request"), Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: proto.String("next"), Number: proto.Int32(1), TypeName: proto.String(".Request")},
+				{Name: proto.String("node"), Number: proto.Int32(2), TypeName: proto.String(".Node")},
+			}},
+			{Name: proto.String("Node"), Field: []*descriptorpb.FieldDescriptorProto{
+				{Name: proto.String("child"), Number: proto.Int32(1), TypeName: proto.String(".Node")},
+			}},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := file.Messages().ByName("Request")
+	g := NewGenerator(WithBundle())
+	if err := g.Add(desc); err != nil {
+		t.Fatal(err)
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource("bundle.json", g.Generate()[desc.FullName()]); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := c.Compile("bundle.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, schema := range []*jsonschema.Schema{bundle, compileInput(t, desc), compileInput(t, desc, WithBundle())} {
+		nested := map[string]any{}
+		input := map[string]any{"next": map[string]any{"node": map[string]any{"child": nested}}}
+		if err := schema.Validate(input); err != nil {
+			t.Fatal(err)
+		}
+		nested["next"] = map[string]any{}
+		if err := schema.Validate(input); err == nil {
+			t.Fatal("nested Node accepted a field belonging only to Request")
+		}
+	}
+}
 
 func TestBase64EncodedLength(t *testing.T) {
 	tests := []struct {
